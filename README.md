@@ -131,7 +131,7 @@ Each source has its own requirements and OS support:
 | Source | OS support | What you need |
 |---|---|---|
 | **Amp** | macOS / Linux / Windows (where AMP CLI is available) | [Amp CLI](https://ampcode.com) installed and available on PATH (or at `~/.amp/bin/amp`) |
-| **Claude** | macOS / Linux / Windows | [Claude Code](https://claude.com/claude-code) installed and signed in with a Claude subscription (Pro/Max/Team). Rashun never refreshes the token itself, so open Claude Code occasionally to keep it fresh |
+| **Claude** | macOS / Linux / Windows | [Claude Code](https://claude.com/claude-code) installed and signed in with a Claude subscription (Pro/Max/Team). When the token expires, Rashun renews it the same way Claude Code does and saves it back, so you do not need to open Claude Code to keep it fresh |
 | **Copilot** | macOS / Linux / Windows | [GitHub CLI (`gh`)](https://cli.github.com/) installed, authenticated (`gh auth login`), and available on PATH |
 | **Codex** | macOS only (Codex app/CLI currently macOS) | Codex app/CLI installed and signed in, with local auth at `~/.codex/auth.json` and session logs in `~/.codex/sessions` |
 | **Gemini** | macOS / Linux / Windows (where Gemini CLI is available) | Gemini CLI installed and authenticated (credentials at `~/.gemini/oauth_creds.json`) |

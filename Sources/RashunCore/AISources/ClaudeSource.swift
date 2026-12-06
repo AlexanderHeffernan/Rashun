@@ -8,9 +8,14 @@ import Foundation
 // calls (`api.anthropic.com/api/oauth/usage`). The OAuth token is read from Claude Code's
 // own credential store: the macOS login Keychain item "Claude Code-credentials" (read via
 // `/usr/bin/security`, which Claude Code already trusts, so no Keychain prompt appears), or
-// `~/.claude/.credentials.json` on Linux/Windows. Refreshing the token here would rotate
-// Claude Code's refresh token behind its back and could sign it out, so this source never
-// refreshes on its own; it surfaces an "open Claude Code" error once the token expires.
+// `~/.claude/.credentials.json` on Linux/Windows.
+//
+// The access token lasts a few hours. When it is about to expire, this source renews it the
+// way a second Claude Code process would, so it never signs Claude Code out: it takes Claude
+// Code's refresh lock (`<config dir>/.oauth_refresh.lock` and the legacy `<config dir>.lock`),
+// re-reads the store and uses a token another process already renewed, and otherwise redeems
+// the refresh token and writes the rotated tokens back to the same store. Claude Code re-reads
+// the store under the same lock before it refreshes, so it picks the new tokens up.
 //
 // Metrics:
 //   - Session: the rolling 5-hour window (`five_hour`).
@@ -172,8 +177,18 @@ public struct ClaudeSource: AISource {
     }
 
     private func fetchUsageByMetric() async throws -> [String: UsageResult] {
-        let credentials = try readCredentials()
-        let response = try await fetchUsageResponse(accessToken: credentials.accessToken)
+        var credentials = try parseCredentials(from: readCredentialStore().data)
+        if credentials.needsRefresh(now: Date()) {
+            credentials = try await refreshCredentials(replacing: credentials.accessToken)
+        }
+        let response: ClaudeUsageResponse
+        do {
+            response = try await fetchUsageResponse(accessToken: credentials.accessToken)
+        } catch ClaudeFetchError.accessTokenExpired {
+            // Rejected before its recorded expiry (revoked, or the clock is off): renew once.
+            credentials = try await refreshCredentials(replacing: credentials.accessToken)
+            response = try await fetchUsageResponse(accessToken: credentials.accessToken)
+        }
         let parsed = parseUsageByMetric(from: response)
         guard !parsed.isEmpty else {
             throw ClaudeFetchError.usagePayloadInvalid
@@ -244,21 +259,60 @@ public struct ClaudeSource: AISource {
 
     // MARK: - Credentials
 
-    private func readCredentials() throws -> ClaudeOAuthCredentials {
-        var data: Data?
-        #if os(macOS)
-            data = try readKeychainCredentials()
-        #endif
-        if data == nil {
-            data = try readCredentialsFile()
-        }
-        guard let data else {
-            throw ClaudeFetchError.credentialsMissing(location: credentialsLocationDescription)
-        }
-        return try parseCredentials(from: data, now: Date())
+    private enum CredentialStoreLocation {
+        case keychain
+        case file(URL)
     }
 
-    public func parseCredentials(from data: Data, now: Date) throws -> ClaudeOAuthCredentials {
+    private struct CredentialStore {
+        let data: Data
+        let location: CredentialStoreLocation
+    }
+
+    private func readCredentialStore() throws -> CredentialStore {
+        #if os(macOS)
+            if let data = try readKeychainCredentials() {
+                return CredentialStore(data: data, location: .keychain)
+            }
+        #endif
+        if let data = try readCredentialsFile() {
+            return CredentialStore(data: data, location: .file(credentialsFileURL))
+        }
+        throw ClaudeFetchError.credentialsMissing(location: credentialsLocationDescription)
+    }
+
+    private func writeCredentialStore(_ data: Data, to location: CredentialStoreLocation) throws {
+        switch location {
+        case .keychain:
+            #if os(macOS)
+                try writeKeychainCredentials(data)
+            #else
+                break
+            #endif
+        case .file(let url):
+            // Write a private temporary file and swap it in, so the tokens are never readable
+            // by other users and a crash cannot leave a half-written store.
+            let temporaryURL = url.deletingLastPathComponent()
+                .appendingPathComponent(".credentials.rashun-\(UUID().uuidString).tmp")
+            guard
+                FileManager.default.createFile(
+                    atPath: temporaryURL.path, contents: data,
+                    attributes: [.posixPermissions: 0o600])
+            else {
+                throw ClaudeFetchError.tokenRefreshFailed(
+                    message: "Could not write \(url.path).")
+            }
+            do {
+                _ = try FileManager.default.replaceItemAt(url, withItemAt: temporaryURL)
+            } catch {
+                try? FileManager.default.removeItem(at: temporaryURL)
+                throw ClaudeFetchError.tokenRefreshFailed(
+                    message: "Could not write \(url.path): \((error as NSError).localizedDescription)")
+            }
+        }
+    }
+
+    public func parseCredentials(from data: Data) throws -> ClaudeOAuthCredentials {
         let file: ClaudeCredentialsFile
         do {
             file = try JSONDecoder().decode(ClaudeCredentialsFile.self, from: data)
@@ -270,19 +324,79 @@ public struct ClaudeSource: AISource {
         else {
             throw ClaudeFetchError.accessTokenMissing
         }
-        if let expiresAt = oauth.expiresAt,
-            Date(timeIntervalSince1970: expiresAt / 1000) <= now
-        {
+        return ClaudeOAuthCredentials(
+            accessToken: accessToken,
+            refreshToken: oauth.refreshToken.flatMap { $0.isEmpty ? nil : $0 },
+            expiresAt: oauth.expiresAt.map { Date(timeIntervalSince1970: $0 / 1000) },
+            scopes: oauth.scopes,
+            clientID: oauth.clientId)
+    }
+
+    /// Renews the access token while holding Claude Code's refresh lock. Returns the token
+    /// another process stored meanwhile when there is one, so a refresh token is never
+    /// redeemed twice.
+    private func refreshCredentials(replacing staleAccessToken: String) async throws
+        -> ClaudeOAuthCredentials
+    {
+        let lock = try await ClaudeRefreshLock.acquire(configDirectory: configDirectoryURL)
+        defer { lock.release() }
+
+        let store = try readCredentialStore()
+        let current = try parseCredentials(from: store.data)
+        if current.accessToken != staleAccessToken {
+            return current
+        }
+        guard let refreshToken = current.refreshToken else {
             throw ClaudeFetchError.accessTokenExpired(statusCode: nil)
         }
-        return ClaudeOAuthCredentials(accessToken: accessToken)
+
+        let refreshed = try await requestTokenRefresh(
+            refreshToken: refreshToken, clientID: current.clientID, scopes: current.scopes)
+
+        // Merge into a fresh read so fields Claude Code wrote meanwhile are kept.
+        let latest = try readCredentialStore()
+        guard
+            let updated = try Self.credentialStore(
+                latest.data, applying: refreshed, postedRefreshToken: refreshToken, now: Date())
+        else {
+            return try parseCredentials(from: latest.data)
+        }
+        try writeCredentialStore(updated, to: latest.location)
+        return try parseCredentials(from: updated)
+    }
+
+    /// Returns `data` with the renewed tokens applied, or nil when the stored refresh token is
+    /// no longer the one that was redeemed (another process renewed it first). Every other
+    /// field in the store is kept as is.
+    static func credentialStore(
+        _ data: Data, applying refreshed: ClaudeTokenRefreshResponse, postedRefreshToken: String,
+        now: Date
+    ) throws -> Data? {
+        guard var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            var oauth = root["claudeAiOauth"] as? [String: Any]
+        else {
+            throw ClaudeFetchError.credentialsReadFailed(message: "Unexpected credentials format.")
+        }
+        guard oauth["refreshToken"] as? String == postedRefreshToken else { return nil }
+
+        oauth["accessToken"] = refreshed.accessToken
+        oauth["refreshToken"] = refreshed.refreshToken ?? postedRefreshToken
+        let lifetime = refreshed.expiresIn ?? 3600
+        oauth["expiresAt"] = Int64((now.timeIntervalSince1970 + lifetime) * 1000)
+        if let scope = refreshed.scope {
+            oauth["scopes"] = scope.split(separator: " ").map(String.init)
+        }
+        root["claudeAiOauth"] = oauth
+        return try JSONSerialization.data(withJSONObject: root)
     }
 
     #if os(macOS)
+        private static let keychainService = "Claude Code-credentials"
+
         private func readKeychainCredentials() throws -> Data? {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-            process.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
+            process.arguments = ["find-generic-password", "-s", Self.keychainService, "-w"]
 
             let stdoutPipe = Pipe()
             process.standardOutput = stdoutPipe
@@ -298,14 +412,54 @@ public struct ClaudeSource: AISource {
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return trimmed.isEmpty ? nil : Data(trimmed.utf8)
         }
+
+        /// Updates the Keychain item the way Claude Code does: `security -i` with the command
+        /// on stdin keeps the tokens out of the process list, and `-X` passes them as hex.
+        private func writeKeychainCredentials(_ data: Data) throws {
+            let hex = data.map { String(format: "%02x", $0) }.joined()
+            let command =
+                "add-generic-password -U -a \"\(Self.keychainAccount)\" -s \"\(Self.keychainService)\" -X \"\(hex)\"\n"
+
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+            process.arguments = ["-i"]
+            let stdinPipe = Pipe()
+            process.standardInput = stdinPipe
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+
+            try process.run()
+            stdinPipe.fileHandleForWriting.write(Data(command.utf8))
+            try stdinPipe.fileHandleForWriting.close()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                throw ClaudeFetchError.tokenRefreshFailed(
+                    message: "Could not update the Keychain (security exited \(process.terminationStatus)).")
+            }
+        }
+
+        /// The account Claude Code files its Keychain item under.
+        private static var keychainAccount: String {
+            let user = ProcessInfo.processInfo.environment["USER"] ?? NSUserName()
+            let allowed = CharacterSet(
+                charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+            guard !user.isEmpty, user.unicodeScalars.allSatisfy(allowed.contains) else {
+                return "claude-code-user"
+            }
+            return user
+        }
     #endif
 
-    private var credentialsFileURL: URL {
-        let configDir =
+    private var configDirectoryURL: URL {
+        let path =
             ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]
             .map { NSString(string: $0).expandingTildeInPath }
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".claude").path
-        return URL(fileURLWithPath: configDir).appendingPathComponent(".credentials.json")
+        return URL(fileURLWithPath: path)
+    }
+
+    private var credentialsFileURL: URL {
+        configDirectoryURL.appendingPathComponent(".credentials.json")
     }
 
     private var credentialsLocationDescription: String {
@@ -363,6 +517,45 @@ public struct ClaudeSource: AISource {
         }
     }
 
+    private let tokenURL = URL(string: "https://platform.claude.com/v1/oauth/token")!
+    /// Claude Code's OAuth client, used when the store does not name one.
+    private let defaultClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+
+    private func requestTokenRefresh(refreshToken: String, clientID: String?, scopes: [String]?)
+        async throws -> ClaudeTokenRefreshResponse
+    {
+        var body: [String: String] = [
+            "grant_type": "refresh_token",
+            "refresh_token": refreshToken,
+            "client_id": clientID ?? defaultClientID,
+        ]
+        if let scopes, !scopes.isEmpty {
+            body["scope"] = scopes.joined(separator: " ")
+        }
+
+        var request = URLRequest(url: tokenURL, timeoutInterval: 30)
+        request.httpMethod = "POST"
+        request.addValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
+        // 400/401 mean the refresh token was revoked or already used: only signing in again helps.
+        if statusCode == 400 || statusCode == 401 {
+            throw ClaudeFetchError.accessTokenExpired(statusCode: statusCode)
+        }
+        guard statusCode == 200 else {
+            throw ClaudeFetchError.tokenRefreshFailed(
+                message: "HTTP \(statusCode). \(bodySnippet(from: data))")
+        }
+        guard let refreshed = try? JSONDecoder().decode(ClaudeTokenRefreshResponse.self, from: data),
+            !refreshed.accessToken.isEmpty
+        else {
+            throw ClaudeFetchError.tokenRefreshFailed(message: "Unexpected token response.")
+        }
+        return refreshed
+    }
+
     private func bodySnippet(from data: Data, maxLength: Int = 500) -> String {
         let raw = String(data: data, encoding: .utf8) ?? ""
         let singleLine =
@@ -399,7 +592,13 @@ public struct ClaudeSource: AISource {
                 return SourceFetchErrorPresentation(
                     shortMessage: "Claude auth expired",
                     detailedMessage:
-                        "The Claude Code access token has expired. Open Claude Code (run `claude`) to refresh it, then try again."
+                        "Claude Code's sign-in has expired and could not be renewed. Open Claude Code (run `claude`) and sign in again if it asks, then try again."
+                )
+            case .tokenRefreshFailed(let message):
+                return SourceFetchErrorPresentation(
+                    shortMessage: "Claude auth renewal failed",
+                    detailedMessage:
+                        "Rashun could not renew Claude Code's sign-in. \(message) Rashun will try again shortly; opening Claude Code (run `claude`) also renews it."
                 )
             case .rateLimited(let retryAt):
                 let retryText: String
@@ -478,6 +677,7 @@ public enum ClaudeFetchError: Error {
     case credentialsReadFailed(message: String)
     case accessTokenMissing
     case accessTokenExpired(statusCode: Int?)
+    case tokenRefreshFailed(message: String)
     case rateLimited(retryAt: Date?)
     case usageAPIStatus(statusCode: Int, bodySnippet: String)
     case usagePayloadInvalid
@@ -492,6 +692,16 @@ struct ClaudeUsageCacheState: Codable, Equatable {
 
 public struct ClaudeOAuthCredentials: Sendable, Equatable {
     public let accessToken: String
+    public let refreshToken: String?
+    public let expiresAt: Date?
+    public let scopes: [String]?
+    public let clientID: String?
+
+    /// Renew within five minutes of expiry, the same margin Claude Code uses.
+    public func needsRefresh(now: Date) -> Bool {
+        guard let expiresAt else { return false }
+        return now.addingTimeInterval(5 * 60) >= expiresAt
+    }
 }
 
 struct ClaudeCredentialsFile: Decodable {
@@ -500,8 +710,91 @@ struct ClaudeCredentialsFile: Decodable {
 
 struct ClaudeCredentialsOAuth: Decodable {
     let accessToken: String?
+    let refreshToken: String?
     /// Milliseconds since the Unix epoch.
     let expiresAt: Double?
+    let scopes: [String]?
+    let clientId: String?
+}
+
+struct ClaudeTokenRefreshResponse: Decodable {
+    let accessToken: String
+    let refreshToken: String?
+    let expiresIn: Double?
+    let scope: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case accessToken = "access_token"
+        case refreshToken = "refresh_token"
+        case expiresIn = "expires_in"
+        case scope
+    }
+}
+
+/// Claude Code's cross-process OAuth refresh lock, taken the way its `proper-lockfile`
+/// dependency does: each lock is a directory created atomically with `mkdir`, and one whose
+/// modification time is over a minute old belongs to a dead process and may be taken over.
+struct ClaudeRefreshLock {
+    static let staleAge: TimeInterval = 60
+    let paths: [URL]
+
+    static func paths(configDirectory: URL) -> [URL] {
+        let resolved = configDirectory.resolvingSymlinksInPath()
+        return [
+            configDirectory.appendingPathComponent(".oauth_refresh.lock"),
+            URL(fileURLWithPath: resolved.path + ".lock"),
+        ]
+    }
+
+    /// Waits up to about five seconds for another process to finish refreshing.
+    static func acquire(configDirectory: URL, attempts: Int = 5) async throws -> ClaudeRefreshLock {
+        try? FileManager.default.createDirectory(
+            at: configDirectory, withIntermediateDirectories: true)
+        let paths = paths(configDirectory: configDirectory)
+        for attempt in 0..<attempts {
+            if let lock = tryAcquire(paths: paths, now: Date()) {
+                return lock
+            }
+            if attempt < attempts - 1 {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+        throw ClaudeFetchError.tokenRefreshFailed(
+            message: "Another Claude Code process is renewing the sign-in.")
+    }
+
+    static func tryAcquire(paths: [URL], now: Date) -> ClaudeRefreshLock? {
+        var held: [URL] = []
+        for path in paths {
+            guard makeLockDirectory(at: path, now: now) else {
+                ClaudeRefreshLock(paths: held).release()
+                return nil
+            }
+            held.append(path)
+        }
+        return ClaudeRefreshLock(paths: held)
+    }
+
+    private static func makeLockDirectory(at path: URL, now: Date) -> Bool {
+        let fileManager = FileManager.default
+        if (try? fileManager.createDirectory(at: path, withIntermediateDirectories: false)) != nil {
+            return true
+        }
+        guard let modified = try? fileManager.attributesOfItem(atPath: path.path)[.modificationDate]
+            as? Date,
+            now.timeIntervalSince(modified) > staleAge
+        else {
+            return false
+        }
+        try? fileManager.removeItem(at: path)
+        return (try? fileManager.createDirectory(at: path, withIntermediateDirectories: false)) != nil
+    }
+
+    func release() {
+        for path in paths.reversed() {
+            try? FileManager.default.removeItem(at: path)
+        }
+    }
 }
 
 public struct ClaudeUsageResponse: Decodable {

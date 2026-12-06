@@ -112,31 +112,113 @@ final class ClaudeSourceTests: XCTestCase {
         XCTAssertNil(usages["claude-weekly-fable"])
     }
 
-    func testParseCredentials_validToken() throws {
+    func testParseCredentials_readsRefreshFields() throws {
         let json = """
-            {"claudeAiOauth": {"accessToken": "sk-ant-oat01-test", "refreshToken": "r", "expiresAt": 2000000000000}}
+            {"claudeAiOauth": {"accessToken": "sk-ant-oat01-test", "refreshToken": "r",
+             "expiresAt": 2000000000000, "scopes": ["user:inference", "user:profile"]}}
             """
-        let credentials = try source.parseCredentials(
-            from: Data(json.utf8), now: Date(timeIntervalSince1970: 1_900_000_000))
+        let credentials = try source.parseCredentials(from: Data(json.utf8))
         XCTAssertEqual(credentials.accessToken, "sk-ant-oat01-test")
+        XCTAssertEqual(credentials.refreshToken, "r")
+        XCTAssertEqual(credentials.expiresAt, Date(timeIntervalSince1970: 2_000_000_000))
+        XCTAssertEqual(credentials.scopes, ["user:inference", "user:profile"])
+        XCTAssertNil(credentials.clientID)
     }
 
-    func testParseCredentials_expiredToken() {
-        let json = """
-            {"claudeAiOauth": {"accessToken": "sk-ant-oat01-test", "expiresAt": 1000}}
+    func testNeedsRefresh_withinFiveMinutesOfExpiry() {
+        let expiry = Date(timeIntervalSince1970: 2_000_000_000)
+        let credentials = ClaudeOAuthCredentials(
+            accessToken: "a", refreshToken: "r", expiresAt: expiry, scopes: nil, clientID: nil)
+        XCTAssertFalse(credentials.needsRefresh(now: expiry.addingTimeInterval(-5 * 60 - 1)))
+        XCTAssertTrue(credentials.needsRefresh(now: expiry.addingTimeInterval(-5 * 60 + 1)))
+        XCTAssertTrue(credentials.needsRefresh(now: expiry.addingTimeInterval(3600)))
+    }
+
+    func testCredentialStore_appliesRotatedTokensAndKeepsOtherFields() throws {
+        let stored = """
+            {"claudeAiOauth": {"accessToken": "old-access", "refreshToken": "old-refresh",
+             "expiresAt": 1000, "scopes": ["user:inference"], "subscriptionType": "max",
+             "rateLimitTier": "default_claude_max_20x"},
+             "mcpOAuth": {"server": {"accessToken": "mcp"}}}
             """
-        XCTAssertThrowsError(
-            try source.parseCredentials(from: Data(json.utf8), now: Date())
-        ) { error in
-            guard case ClaudeFetchError.accessTokenExpired = error else {
-                return XCTFail("Expected accessTokenExpired, got \(error)")
-            }
-        }
+        let refreshed = try JSONDecoder().decode(
+            ClaudeTokenRefreshResponse.self,
+            from: Data(
+                #"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":28800,"scope":"user:inference user:profile"}"#
+                    .utf8))
+        let now = Date(timeIntervalSince1970: 1_900_000_000)
+
+        let updated = try XCTUnwrap(
+            ClaudeSource.credentialStore(
+                Data(stored.utf8), applying: refreshed, postedRefreshToken: "old-refresh", now: now))
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: updated) as? [String: Any])
+        let oauth = try XCTUnwrap(root["claudeAiOauth"] as? [String: Any])
+        XCTAssertEqual(oauth["accessToken"] as? String, "new-access")
+        XCTAssertEqual(oauth["refreshToken"] as? String, "new-refresh")
+        XCTAssertEqual((oauth["expiresAt"] as? NSNumber)?.int64Value, 1_900_028_800_000)
+        XCTAssertEqual(oauth["scopes"] as? [String], ["user:inference", "user:profile"])
+        XCTAssertEqual(oauth["subscriptionType"] as? String, "max")
+        XCTAssertEqual(oauth["rateLimitTier"] as? String, "default_claude_max_20x")
+        XCTAssertNotNil(root["mcpOAuth"])
+
+        let credentials = try source.parseCredentials(from: updated)
+        XCTAssertFalse(credentials.needsRefresh(now: now))
+    }
+
+    func testCredentialStore_keepsRefreshTokenWhenNotRotated() throws {
+        let stored = #"{"claudeAiOauth": {"accessToken": "a", "refreshToken": "keep", "expiresAt": 1}}"#
+        let refreshed = try JSONDecoder().decode(
+            ClaudeTokenRefreshResponse.self,
+            from: Data(#"{"access_token":"b","expires_in":60}"#.utf8))
+        let updated = try XCTUnwrap(
+            ClaudeSource.credentialStore(
+                Data(stored.utf8), applying: refreshed, postedRefreshToken: "keep", now: Date()))
+        let credentials = try source.parseCredentials(from: updated)
+        XCTAssertEqual(credentials.accessToken, "b")
+        XCTAssertEqual(credentials.refreshToken, "keep")
+    }
+
+    func testCredentialStore_skipsWriteWhenAnotherProcessRotatedFirst() throws {
+        let stored = #"{"claudeAiOauth": {"accessToken": "c", "refreshToken": "theirs", "expiresAt": 1}}"#
+        let refreshed = try JSONDecoder().decode(
+            ClaudeTokenRefreshResponse.self, from: Data(#"{"access_token":"b"}"#.utf8))
+        XCTAssertNil(
+            try ClaudeSource.credentialStore(
+                Data(stored.utf8), applying: refreshed, postedRefreshToken: "mine", now: Date()))
+    }
+
+    func testRefreshLock_matchesClaudeCodePaths() {
+        let paths = ClaudeRefreshLock.paths(configDirectory: URL(fileURLWithPath: "/tmp/x/.claude"))
+        XCTAssertEqual(paths.map(\.path), ["/tmp/x/.claude/.oauth_refresh.lock", "/tmp/x/.claude.lock"])
+    }
+
+    func testRefreshLock_excludesOtherHoldersAndTakesOverStaleLocks() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rashun-claude-lock-\(UUID().uuidString)")
+        let configDirectory = root.appendingPathComponent(".claude")
+        try FileManager.default.createDirectory(at: configDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = ClaudeRefreshLock.paths(configDirectory: configDirectory)
+        let now = Date()
+
+        // Claude Code holds only the legacy lock: Rashun must not proceed, and must not leave
+        // the first lock behind.
+        try FileManager.default.createDirectory(at: paths[1], withIntermediateDirectories: false)
+        XCTAssertNil(ClaudeRefreshLock.tryAcquire(paths: paths, now: now))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths[0].path))
+
+        // A lock last touched over a minute ago belongs to a dead process.
+        let lock = try XCTUnwrap(
+            ClaudeRefreshLock.tryAcquire(paths: paths, now: now.addingTimeInterval(61)))
+        XCTAssertNil(ClaudeRefreshLock.tryAcquire(paths: paths, now: now))
+        lock.release()
+        XCTAssertFalse(paths.contains { FileManager.default.fileExists(atPath: $0.path) })
+        XCTAssertNotNil(ClaudeRefreshLock.tryAcquire(paths: paths, now: now))
     }
 
     func testParseCredentials_missingOAuthBlock() {
         XCTAssertThrowsError(
-            try source.parseCredentials(from: Data("{}".utf8), now: Date())
+            try source.parseCredentials(from: Data("{}".utf8))
         ) { error in
             guard case ClaudeFetchError.accessTokenMissing = error else {
                 return XCTFail("Expected accessTokenMissing, got \(error)")
